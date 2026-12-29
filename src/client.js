@@ -220,6 +220,7 @@ return {
       // editing: { sessionId, id, originalContent, originalText, text } | null
       const [editing, setEditing] = React.useState(null)
       const editingRef = React.useRef(null)
+      const mounted = React.useRef(true)
       const sessionId = props.sessionId
       // RC 系列的只读 subagent 会话与官方 QueueDock 一样不提供修改操作。
       const subagent = session && session.subagent
@@ -240,51 +241,6 @@ return {
         setEditing(next)
       }
 
-      // 组件卸载时编辑器仍未发送/取消：尽量把原消息放回队列，不能恢复时记录明确错误，绝不静默丢弃。
-      React.useEffect(() => () => {
-        const pending = editingRef.current
-        if (pending === null) return
-        editingRef.current = null
-        try {
-          const sessions = ctx.get('sessions')
-          const binding = sessions === undefined ? undefined : sessions.binding(pending.sessionId)
-          const prompt = binding && binding.session ? binding.session.prompt : undefined
-          if (typeof prompt !== 'function') {
-            console.error('[dsh-recall-unread] editor closed before send and this runtime cannot restore the recalled message', pending.originalContent)
-            return
-          }
-          Promise.resolve(prompt.call(binding.session, pending.originalContent, 'steer')).then((result) => {
-            if (!accepted(result)) console.error('[dsh-recall-unread] could not restore the recalled message on close', result)
-          }, (error) => {
-            console.error('[dsh-recall-unread] could not restore the recalled message on close', error)
-          })
-        } catch (error) {
-          console.error('[dsh-recall-unread] could not restore the recalled message on close', error)
-        }
-      }, [])
-
-      // 同一组件实例被切换到另一个会话时，把上一个会话的未发送原文放回原会话。
-      React.useEffect(() => {
-        if (editing === null || editing.sessionId === sessionId) return
-        const stale = editing
-        commitEditing(null)
-        const fail = (error) => {
-          console.error('[dsh-recall-unread] could not restore the recalled message after a session change', error)
-          setStatus({ kind: 'error', key: 'restoreFailedLost', params: { text: stale.originalText }, sticky: true })
-        }
-        try {
-          const sessions = ctx.get('sessions')
-          const binding = sessions === undefined ? undefined : sessions.binding(stale.sessionId)
-          const prompt = binding && binding.session ? binding.session.prompt : undefined
-          if (typeof prompt !== 'function') { fail('session prompt unavailable'); return }
-          Promise.resolve(prompt.call(binding.session, stale.originalContent, 'steer')).then((result) => {
-            if (!accepted(result)) fail(result)
-          }, fail)
-        } catch (error) { fail(error) }
-      }, [editing, sessionId])
-
-      if ((visibleRows.length === 0 && status === null && activeEditing === null) || sessionId === undefined) return null
-
       const sessionPrompt = (targetSessionId) => {
         const sessions = ctx.get('sessions')
         const binding = sessions === undefined ? undefined : sessions.binding(targetSessionId)
@@ -297,6 +253,38 @@ return {
         if (target === null) throw new Error('session prompt unavailable')
         return target.prompt.call(target.binding.session, content, 'steer')
       }
+
+      const restoreDetached = async (draft, showNotice = false) => {
+        try {
+          const result = await sendContent(draft.sessionId, draft.originalContent)
+          if (!accepted(result)) throw new Error('session prompt did not accept the original message')
+        } catch (error) {
+          console.error('[dsh-recall-unread] could not restore the recalled message after leaving the editor', error)
+          if (showNotice && mounted.current) {
+            setStatus({ kind: 'error', key: 'restoreFailedLost', params: { text: draft.originalText }, sticky: true })
+          }
+        }
+      }
+
+      // 关闭后由当前草稿或在途操作之一负责恢复，不能两处同时重发。
+      React.useEffect(() => {
+        mounted.current = true
+        return () => {
+          mounted.current = false
+          const draft = editingRef.current
+          editingRef.current = null
+          if (draft !== null) void restoreDetached(draft)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        // 发送/取消在途时 editingRef 为空：等 RPC 结果再决定是否恢复。
+        if (editing === null || editingRef.current !== editing || editing.sessionId === sessionId) return
+        commitEditing(null)
+        void restoreDetached(editing, true)
+      }, [editing, sessionId])
+
+      if ((visibleRows.length === 0 && status === null && activeEditing === null) || sessionId === undefined) return null
 
       const recall = async (row) => {
         const sessions = ctx.get('sessions')
@@ -375,14 +363,19 @@ return {
         try {
           const result = await recall(row)
           if (accepted(result)) {
-            commitEditing({
+            const draft = {
               sessionId,
               id: row.id,
               originalContent: textContentOf(row),
               originalText,
               text: originalText,
-            })
-            setStatus(null)
+            }
+            if (mounted.current) {
+              commitEditing(draft)
+              setStatus(null)
+            } else {
+              await restoreDetached(draft)
+            }
           } else {
             const code = result && (result.code || (result.error && result.error.code))
             setStatus({ kind: 'error', key: alreadySending(code) ? 'alreadySending' : 'failed' })
@@ -397,56 +390,65 @@ return {
       }
 
       const doSend = async () => {
-        if (busyRef.current || editing === null || editing.sessionId !== sessionId) return
-        if (editing.text.trim() === '') return
-        const current = editing
+        const current = editingRef.current
+        if (busyRef.current || current === null || current.sessionId !== sessionId || current.text.trim() === '') return
         editingRef.current = null // 发送已开始：卸载时不再把原消息放回，避免重复入队
         busyRef.current = true
         setBusy('__send__')
         setStatus(null)
+        const onFailure = async () => {
+          if (!mounted.current) return restoreDetached(current)
+          // 提交新的对象，确保切会话时的恢复 effect 在 RPC 失败后重新执行。
+          commitEditing({ ...current })
+          setStatus({ kind: 'error', key: 'sendFailed', sticky: true })
+        }
         try {
           const result = await sendContent(sessionId, [{ type: 'text', text: current.text }])
           if (accepted(result)) {
-            commitEditing(null)
-            setStatus({ kind: 'info', key: 'resent' })
+            if (mounted.current) {
+              commitEditing(null)
+              setStatus({ kind: 'info', key: 'resent' })
+            }
           } else {
-            editingRef.current = current
-            setStatus({ kind: 'error', key: 'sendFailed', sticky: true })
+            await onFailure()
           }
         } catch (error) {
-          editingRef.current = current
-          setStatus({ kind: 'error', key: 'sendFailed', sticky: true })
+          await onFailure()
           console.error('[dsh-recall-unread] send edited message failed', error)
         } finally {
           busyRef.current = false
-          setBusy(null)
+          if (mounted.current) setBusy(null)
         }
       }
 
       const doCancel = async () => {
-        if (busyRef.current || editing === null || editing.sessionId !== sessionId) return
-        const current = editing
+        const current = editingRef.current
+        if (busyRef.current || current === null || current.sessionId !== sessionId) return
         editingRef.current = null
         busyRef.current = true
         setBusy('__restore__')
         setStatus(null)
+        const onFailure = async () => {
+          if (!mounted.current) return restoreDetached(current)
+          commitEditing({ ...current, text: current.originalText })
+          setStatus({ kind: 'error', key: 'restoreFailed', sticky: true })
+        }
         try {
           const result = await sendContent(sessionId, current.originalContent)
           if (accepted(result)) {
-            commitEditing(null)
-            setStatus({ kind: 'info', key: 'restored' })
+            if (mounted.current) {
+              commitEditing(null)
+              setStatus({ kind: 'info', key: 'restored' })
+            }
           } else {
-            // 恢复失败：原文留在编辑框里，可重试取消或直接发送，绝不静默丢失。
-            commitEditing({ ...current, text: current.originalText })
-            setStatus({ kind: 'error', key: 'restoreFailed', sticky: true })
+            await onFailure()
           }
         } catch (error) {
-          commitEditing({ ...current, text: current.originalText })
-          setStatus({ kind: 'error', key: 'restoreFailed', sticky: true })
+          await onFailure()
           console.error('[dsh-recall-unread] restore original message failed', error)
         } finally {
           busyRef.current = false
-          setBusy(null)
+          if (mounted.current) setBusy(null)
         }
       }
 

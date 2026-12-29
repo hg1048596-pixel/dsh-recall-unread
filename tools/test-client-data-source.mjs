@@ -523,6 +523,39 @@ for (const variant of ['static', 'dynamic']) {
     assert.equal(client.errors.length, 0)
   })
 
+  test(`${variant}: a recall resolving after unmount restores the original once`, async (t) => {
+    const client = setup(t)
+    const pending = deferred()
+    client.respond(() => pending.promise)
+    const view = client.render(projectionProps({ 'next-step': [userRow('s1', '原文')] }))
+    const edit = button(view, '编辑').props.onClick()
+    client.dispose()
+    assert.equal(client.prompts.length, 0)
+    pending.resolve({ ok: true, value: { accepted: true } })
+    await edit
+    assert.deepEqual(client.prompts.map((p) => [p.sessionId, p.content[0].text]), [['session-1', '原文']])
+  })
+
+  for (const success of [true, false]) {
+    test(`${variant}: switching sessions while sending waits for ${success ? 'acceptance' : 'rejection'}`, async (t) => {
+      const client = setup(t)
+      await button(client.render(projectionProps({ 'next-step': [userRow('s1', '原文')] })), '编辑').props.onClick()
+      textarea(client.render()).props.onChange({ target: { value: '修改后' } })
+      const pending = deferred()
+      client.respondPrompt(() => client.prompts.length === 1
+        ? pending.promise : Promise.resolve({ ok: true, value: { accepted: true } }))
+      const sending = button(client.render(), '发送').props.onClick()
+      client.render(projectionProps({ 'next-step': [userRow('x1', '别处')] }, { sessionId: 'session-2' }))
+      assert.equal(client.prompts.length, 1, 'switch must not requeue before the send result')
+      pending.resolve(success ? { ok: true, value: { accepted: true } } : failure(variant, 'session/steer-unavailable'))
+      await sending
+      client.render()
+      assert.deepEqual(client.prompts.map((p) => [p.sessionId, p.content[0].text]), success
+        ? [['session-1', '修改后']]
+        : [['session-1', '修改后'], ['session-1', '原文']])
+    })
+  }
+
   test(`${variant}: switching sessions restores the pending original to its own session`, async (t) => {
     const client = setup(t)
     await button(client.render(projectionProps({ 'next-step': [userRow('s1', '原文')] }, { sessionId: 'session-1' })), '编辑').props.onClick()
