@@ -106,6 +106,7 @@ export function createClient(variant, options = {}) {
   const hooks = createHooks()
   const calls = []
   const transports = []
+  const prompts = []
   const errors = []
   const timers = new Set()
   const disposers = []
@@ -121,15 +122,27 @@ export function createClient(variant, options = {}) {
   let disposed = false
   let registered
   let responder = async () => ({ ok: true, value: { accepted: true } })
+  let promptResponder = async () => ({ ok: true, value: { accepted: true } })
   const invoke = async (sessionId, itemId, action, transport) => {
     const call = { sessionId, itemId, action }
     calls.push(call)
     transports.push(transport)
     return responder(call)
   }
+  const invokePrompt = async (sessionId, content, mode, transport) => {
+    const call = { sessionId, content, mode }
+    prompts.push(call)
+    transports.push(transport)
+    return promptResponder(call)
+  }
   const sessions = {
     binding: (sessionId) => options.noBinding ? undefined : {
-      session: { updateQueue: (itemId, action) => invoke(sessionId, itemId, action, 'official-rpc') },
+      session: {
+        updateQueue: (itemId, action) => invoke(sessionId, itemId, action, 'official-rpc'),
+        ...options.noPrompt ? {} : {
+          prompt: (content, mode) => invokePrompt(sessionId, content, mode, 'official-rpc'),
+        },
+      },
     },
   }
   const slots = {
@@ -209,7 +222,7 @@ export function createClient(variant, options = {}) {
   let currentProps
   let tree
   return {
-    calls, transports, errors, timers, styleTags, plugin, browserListeners, React: hooks.React,
+    calls, transports, prompts, errors, timers, styleTags, plugin, browserListeners, React: hooks.React,
     setLocaleService(service) {
       if (disposed) return
       for (const injection of injections) injection.stop()
@@ -220,6 +233,7 @@ export function createClient(variant, options = {}) {
     get registration() { return registered },
     get tree() { return tree },
     respond(callback) { responder = callback },
+    respondPrompt(callback) { promptResponder = callback },
     render(props = currentProps) {
       currentProps = props
       tree = hooks.render(registered.component, props)
